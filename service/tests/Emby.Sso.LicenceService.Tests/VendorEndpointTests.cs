@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Emby.Sso.LicenceService.Activation;
+using Emby.Sso.LicenceService.Storage;
 using Emby.Sso.Licensing;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -140,6 +141,47 @@ namespace Emby.Sso.LicenceService.Tests
 
             Assert.Equal(5, row.GetProperty("seats").GetInt32());
             Assert.Equal("void", row.GetProperty("status").GetString());
+        }
+
+        [Fact]
+        public async Task Put_suspends_and_resumes_without_leaving_a_void_behind()
+        {
+            var hash = Hash();
+            var path = "/v1/vendor/licences/order-1";
+
+            await Send(HttpMethod.Put, path, Body(hash), Token);
+
+            var suspended = await Send(HttpMethod.Put, path, Suspended(hash, "payment dispute"), Token);
+
+            Assert.Equal(HttpStatusCode.OK, suspended.StatusCode);
+            Assert.Equal("suspended", (await Json(suspended)).GetProperty("status").GetString());
+
+            var summary = _service.Store.FindCodeByHash(hash);
+
+            Assert.Equal(CodeStatus.Suspended, summary.Status);
+            Assert.Null(summary.VoidedUtc);
+
+            // Repeating the call changes nothing; a new reason is a change.
+            Assert.Equal(
+                VendorUpsertResult.Unchanged,
+                _service.Store.UpsertVendorCode(
+                    "order-1", hash, "Robin", 3, DateTimeOffset.Parse("2027-10-26T00:00:00Z"),
+                    CodeStatus.Suspended, "payment dispute", _service.Clock.GetUtcNow()));
+
+            var resumed = await Send(HttpMethod.Put, path, Body(hash), Token);
+
+            Assert.Equal("active", (await Json(resumed)).GetProperty("status").GetString());
+            Assert.Null(_service.Store.FindCodeByHash(hash).VoidedUtc);
+        }
+
+        [Fact]
+        public async Task A_suspend_reason_over_500_characters_is_400_naming_the_field()
+        {
+            var response = await Send(
+                HttpMethod.Put, "/v1/vendor/licences/order-1", Suspended(Hash(), new string('r', 501)), Token);
+
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.Equal("suspendReason", (await Json(response)).GetProperty("field").GetString());
         }
 
         [Fact]
@@ -770,6 +812,19 @@ namespace Emby.Sso.LicenceService.Tests
                 expiresUtc = "2027-10-26T00:00:00Z",
                 status,
                 voidReason = reason,
+            });
+        }
+
+        private static string Suspended(string hash, string reason)
+        {
+            return JsonSerializer.Serialize(new
+            {
+                codeHash = hash,
+                licensee = "Robin",
+                seats = 3,
+                expiresUtc = "2027-10-26T00:00:00Z",
+                status = "suspended",
+                suspendReason = reason,
             });
         }
 

@@ -64,6 +64,18 @@ namespace Emby.Sso.Licensing
         public const string StatusClaim = "status";
 
         /// <summary>
+        /// Says a <see cref="Revoked"/> answer is a hold the vendor can lift,
+        /// not an ending. It rides beside the status rather than being a status
+        /// of its own because a plugin that has never heard of a status word
+        /// ignores the whole answer: this way every build stops signing people
+        /// in, and the ones that know the claim can also say why.
+        /// </summary>
+        public const string HoldClaim = "hold";
+
+        /// <summary>The only value <see cref="HoldClaim"/> takes.</summary>
+        public const string HoldSuspended = "suspended";
+
+        /// <summary>
         /// Signs one answer. <paramref name="serverId"/> is the audience and
         /// <paramref name="fingerprint"/> the subject, so the token says which
         /// licence on which server it is about and cannot be moved to another.
@@ -73,7 +85,8 @@ namespace Emby.Sso.Licensing
             string serverId,
             string fingerprint,
             string status,
-            DateTimeOffset now)
+            DateTimeOffset now,
+            bool suspended = false)
         {
             if (key == null)
             {
@@ -98,7 +111,12 @@ namespace Emby.Sso.Licensing
                 throw new ArgumentException("'" + status + "' is not a licence status", nameof(status));
             }
 
-            var payload = JsonSerializer.Serialize(new Dictionary<string, object>
+            if (suspended && status != Revoked)
+            {
+                throw new ArgumentException("only a revoked answer can be a suspension", nameof(suspended));
+            }
+
+            var claims = new Dictionary<string, object>
             {
                 ["iss"] = Issuer,
                 ["aud"] = serverId,
@@ -107,7 +125,14 @@ namespace Emby.Sso.Licensing
                 ["iat"] = EpochTime.GetIntDate(now.UtcDateTime),
                 ["nbf"] = EpochTime.GetIntDate(now.UtcDateTime),
                 ["exp"] = EpochTime.GetIntDate((now + Lifetime).UtcDateTime),
-            });
+            };
+
+            if (suspended)
+            {
+                claims[HoldClaim] = HoldSuspended;
+            }
+
+            var payload = JsonSerializer.Serialize(claims);
 
             return new JsonWebTokenHandler().CreateToken(payload, new SigningCredentials(key, LicenceFormat.Algorithm));
         }

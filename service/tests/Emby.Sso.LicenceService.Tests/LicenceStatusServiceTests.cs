@@ -3,6 +3,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Emby.Sso.LicenceService.Activation;
 using Emby.Sso.LicenceService.RateLimiting;
+using Emby.Sso.LicenceService.Storage;
 using Emby.Sso.Licensing;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -281,6 +282,82 @@ namespace Emby.Sso.LicenceService.Tests
         }
 
         [Fact]
+        public async Task A_suspended_code_is_revoked_with_a_hold_and_comes_back_valid_when_resumed()
+        {
+            var hash = VendorCode("ref-1", PaidUntil, out var code);
+            var fingerprint = LicenceFormat.Fingerprint(await HeldLicence(code));
+
+            Suspend("ref-1", hash, PaidUntil.AddYears(1));
+
+            var held = Statuses().Check(Ask(fingerprint), "10.0.0.1");
+
+            // "revoked" on the wire, so a plugin that has never heard of a
+            // suspension stops too; the hold claim is what says it can lift.
+            Assert.Equal(LicenceStatusToken.Revoked, StatusOf(held.Token));
+            Assert.Equal(LicenceStatusToken.HoldSuspended, HoldOf(held.Token));
+            Assert.Null(held.Licence);
+
+            Extend("ref-1", hash, PaidUntil.AddYears(1));
+
+            var resumed = Statuses().Check(Ask(fingerprint), "10.0.0.1");
+
+            Assert.Equal(LicenceStatusToken.Valid, StatusOf(resumed.Token));
+            Assert.Null(HoldOf(resumed.Token));
+            Assert.NotNull(resumed.Licence);
+        }
+
+        [Fact]
+        public async Task A_voided_code_carries_no_hold()
+        {
+            var hash = VendorCode("ref-1", PaidUntil, out var code);
+            var fingerprint = LicenceFormat.Fingerprint(await HeldLicence(code));
+
+            _service.Store.UpsertVendorCode(
+                "ref-1", hash, "test", 3, PaidUntil, true, "refunded", _service.Clock.GetUtcNow());
+
+            Assert.Null(HoldOf(Statuses().Check(Ask(fingerprint), "10.0.0.1").Token));
+        }
+
+        [Fact]
+        public async Task A_seat_released_on_a_suspended_code_is_plainly_revoked()
+        {
+            // Resuming the code must not bring back a server whose seat was
+            // taken away, so its answer does not promise that it will.
+            var hash = VendorCode("ref-1", PaidUntil, out var code);
+            var fingerprint = LicenceFormat.Fingerprint(await HeldLicence(code));
+
+            Suspend("ref-1", hash, PaidUntil);
+            _service.Store.ReleaseVendorActivation("ref-1", ServerA, _service.Clock.GetUtcNow());
+
+            var reply = Statuses().Check(Ask(fingerprint), "10.0.0.1");
+
+            Assert.Equal(LicenceStatusToken.Revoked, StatusOf(reply.Token));
+            Assert.Null(HoldOf(reply.Token));
+        }
+
+        [Fact]
+        public async Task A_suspended_code_activates_nothing_and_says_so()
+        {
+            var hash = VendorCode("ref-1", PaidUntil, out var code);
+
+            await HeldLicence(code);
+            Suspend("ref-1", hash, PaidUntil);
+
+            foreach (var server in new[] { ServerA, "d5bc6e91458540caa295c4efdda1a58b" })
+            {
+                var reply = _service.Activations.Activate(
+                    new ActivationRequest { Code = code, ServerId = server, PluginVersion = "1.4.0" },
+                    "10.0.0.1");
+
+                Assert.False(reply.IsSuccess);
+                Assert.Equal(ActivationError.LicenceSuspended, reply.Error);
+            }
+
+            // Nothing was recorded for the second server: the seat count is as it was.
+            Assert.Single(_service.Store.FindVendorCode("ref-1").Activations);
+        }
+
+        [Fact]
         public async Task A_released_activation_is_revoked_and_hands_back_no_licence_even_when_extended()
         {
             var hash = VendorCode("ref-1", PaidUntil, out var code);
@@ -395,6 +472,17 @@ namespace Emby.Sso.LicenceService.Tests
         private void Extend(string vendorRef, string hash, DateTimeOffset expires)
         {
             _service.Store.UpsertVendorCode(vendorRef, hash, "test", 3, expires, false, null, _service.Clock.GetUtcNow());
+        }
+
+        private void Suspend(string vendorRef, string hash, DateTimeOffset expires)
+        {
+            _service.Store.UpsertVendorCode(
+                vendorRef, hash, "test", 3, expires, CodeStatus.Suspended, "payment dispute", _service.Clock.GetUtcNow());
+        }
+
+        private static string HoldOf(string token)
+        {
+            return Claims(token).Claims.FirstOrDefault(c => c.Type == LicenceStatusToken.HoldClaim)?.Value;
         }
 
         private async Task<string> HeldLicence(string code, string serverId = ServerA)

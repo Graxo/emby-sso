@@ -151,6 +151,7 @@ these can change without breaking it:
 | `malformed_request` | 400 |
 | `invalid_code` | 400 |
 | `code_exhausted` | 409 |
+| `licence_suspended` | 409 |
 | `rate_limited` | 429, with `Retry-After` |
 | `server_error` | 500 |
 
@@ -179,7 +180,7 @@ can read a code back. `{ref}` is the portal's own id for the sale,
 
 | | |
 | --- | --- |
-| `PUT /v1/vendor/licences/{ref}` | Creates (201) or updates (200) the code for `ref`: `{codeHash, licensee, seats, expiresUtc, status: "active"\|"void", voidReason}`. A hash that is not this ref's — another ref's, or a PayPal/manual code's — is 409 `hash_conflict`. |
+| `PUT /v1/vendor/licences/{ref}` | Creates (201) or updates (200) the code for `ref`: `{codeHash, licensee, seats, expiresUtc, status: "active"\|"suspended"\|"void", voidReason, suspendReason}`. See *Suspending a licence* below. A hash that is not this ref's — another ref's, or a PayPal/manual code's — is 409 `hash_conflict`. |
 | `GET /v1/vendor/licences/{ref}` | `{ref, status, seats, expiresUtc, activations: [{serverId, pluginVersion, firstSeenUtc, lastSeenUtc, releasedUtc}]}`, or 404 `not_found`. `pluginVersion` is the latest a server reported: at activation, and on every `/v1/licence/status` from plugin 1.0.5 on (older plugins send none, which leaves it as it was). |
 | `DELETE /v1/vendor/licences/{ref}/activations/{serverId}` | Frees that server's seat. 204, also when it was already free; 404 `not_found`. |
 | `GET /v1/vendor/unmanaged` | Every code with no ref — PayPal sales, `issue-code` comps — so the portal can import what was sold before it existed, plus codes a portal import adopted (`importRef`). See below. |
@@ -241,6 +242,41 @@ is still mapped (not in `LICENCE_PORTAL_URL` mode), a refund of the original
 sale therefore still voids it, as before it was adopted; the portal sees that as
 `status: "void"` on its next `GET`, and a later `PUT` with `"status":"active"`
 would restore it.
+
+**Suspending a licence.** `PUT` with `"status": "suspended"` (and optionally
+`suspendReason`, up to 500 characters) puts the code on hold; the same `PUT`
+with `"status": "active"` lifts it. It is the reversible one of the three ways
+to stop a licence:
+
+| | What stops | How it comes back |
+| --- | --- | --- |
+| `status: "suspended"` | Every server on the code, and any new activation (`licence_suspended`). Seats and licences are kept. | `status: "active"`. Servers resume by themselves, with the licences they hold. |
+| `status: "void"` | The same, for good: a refund or a chargeback. New activations answer `invalid_code`. | Meant to be final; `status: "active"` does restore it. |
+| `DELETE …/activations/{serverId}` | That one server. Its seat is free again. | The customer activates the code again, if a seat is free. |
+
+A suspended server is answered `revoked` at its next status check, with the
+claim `hold: "suspended"` in the signed token. Plugins up to 1.0.5 read that as
+a plain withdrawal and stop; newer ones tell the operator it is a suspension
+and that nothing needs re-activating. A released seat on a suspended code is
+answered without the hold, so lifting the suspension does not bring it back.
+
+**How fast it takes effect.** A server learns of a suspension, a void or a
+release at its next daily check, so within about a day. A server that blocks
+the check - scheduled task off, firewall, a changed service address - is not
+told, and that is what the lease is for: a plugin newer than 1.0.5 needs a
+signed `valid` (or `unknown`) answer no older than 30 days and stops new single
+sign-ons without one, so it runs out within 30 days of its last answer at the
+latest. Plugins up to 1.0.5 have no lease and keep working until their
+licence's own expiry if they never ask.
+
+**The lease needs this service to sign.** Status answers are signed with the
+licence key, so they exist only when `LICENCE_SIGNING_KEY_PATH` is set. Without
+it `/v1/licence/status` answers 501, no lease can be confirmed, and every
+customer on a plugin newer than 1.0.5 stops new single sign-ons 30 days after
+their licence was issued. The service logs a warning at startup in that mode.
+For the same reason this endpoint is now load-bearing: an outage of this
+service, or a lost signing key, that lasts 30 days stops every customer. Keep
+`/healthz` monitored.
 
 **Check-ins over time.** Every check-in a server makes is counted, per
 activation per UTC day, in the `activation_checkins` table

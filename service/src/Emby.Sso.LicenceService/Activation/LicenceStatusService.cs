@@ -16,11 +16,13 @@ namespace Emby.Sso.LicenceService.Activation
     /// This is that remedy: the plugin asks daily, and a signed answer of
     /// "revoked" stops NEW single sign-ons on that server.
     ///
-    /// WHAT IT IS NOT. It is not enforcement. The plugin FAILS OPEN - no answer
-    /// changes nothing - so anyone willing to firewall this endpoint keeps
-    /// working, and that is deliberate: the alternative is that the vendor's
-    /// server being down silently breaks SSO for everyone who paid. This is a
-    /// business control against honest customers, which is what a refund is.
+    /// IT IS ALSO THE LEASE. A plugin newer than 1.0.5 keeps the signed answer
+    /// and needs one no older than 30 days, so a server that never asks - task
+    /// off, endpoint firewalled - runs out by itself instead of working until
+    /// its licence's own expiry. A single failed check still changes nothing
+    /// for the customer; thirty days of them stops new single sign-ons. That
+    /// makes this endpoint, and the key it signs with, something every
+    /// customer depends on. Plugins up to 1.0.5 fail open and always will.
     ///
     /// THE ANSWER IS SIGNED, and that is not optional. The plugin acts on it by
     /// refusing sign-ins, so an unsigned answer would let anyone standing
@@ -118,6 +120,7 @@ namespace Emby.Sso.LicenceService.Activation
             var now = _time.GetUtcNow();
 
             string status;
+            var suspended = false;
             CodeSummary code;
 
             try
@@ -133,6 +136,13 @@ namespace Emby.Sso.LicenceService.Activation
                       && !_store.IsLicenceReleased(fingerprint)
                         ? LicenceStatusToken.Valid
                         : LicenceStatusToken.Revoked;
+
+                // A hold rather than an ending, and only when nothing final
+                // applies as well: a released seat on a suspended code stays
+                // released when the code is resumed.
+                suspended = code != null
+                    && string.Equals(code.Status, CodeStatus.Suspended, StringComparison.Ordinal)
+                    && !_store.IsLicenceReleased(fingerprint);
             }
             catch (Exception ex)
             {
@@ -167,7 +177,7 @@ namespace Emby.Sso.LicenceService.Activation
                 "licence status server={Server} fingerprint={Fingerprint} status={Status} client={Client}",
                 serverId,
                 fingerprint,
-                status,
+                suspended ? "revoked (suspended)" : status,
                 clientKey);
 
             // Only for valid. Revoked, released, void and unknown never get a
@@ -177,7 +187,7 @@ namespace Emby.Sso.LicenceService.Activation
                 : null;
 
             return LicenceStatusReply.Answered(
-                LicenceStatusToken.Issue(_signingKey, serverId, fingerprint, status, now),
+                LicenceStatusToken.Issue(_signingKey, serverId, fingerprint, status, now, suspended),
                 renewed);
         }
 

@@ -353,6 +353,17 @@ namespace Emby.Sso.LicenceService
                 options.ActivationsAllowed,
                 options.LicenceDays);
 
+            if (signingKey == null)
+            {
+                // Not a preference any more. A plugin newer than 1.0.5 needs
+                // its licence confirmed by a SIGNED status answer at least
+                // every 30 days, and a service that cannot sign answers 501.
+                log.LogWarning(
+                    "this service cannot sign, so POST /v1/licence/status answers 501. Plugins newer than 1.0.5 "
+                    + "stop NEW single sign-ons when their licence has not been confirmed for 30 days: every "
+                    + "customer on such a plugin will lapse unless LICENCE_SIGNING_KEY_PATH is set.");
+            }
+
             // The password is not in Describe() and there is no overload that
             // puts it there.
             log.LogInformation("code delivery by email: {Mail}", options.Mail.Describe());
@@ -1079,6 +1090,7 @@ namespace Emby.Sso.LicenceService
                     return 400;
 
                 case ActivationError.CodeExhausted:
+                case ActivationError.LicenceSuspended:
                     return 409;
 
                 case ActivationError.RateLimited:

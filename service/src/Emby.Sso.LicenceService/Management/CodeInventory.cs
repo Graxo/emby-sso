@@ -48,6 +48,9 @@ namespace Emby.Sso.LicenceService.Management
         /// sale is not one to chase.
         /// </summary>
         Void = 7,
+
+        /// <summary>On hold through the portal. Dealt with there, so it sorts with void.</summary>
+        Suspended = 8,
     }
 
     /// <summary>
@@ -94,6 +97,7 @@ namespace Emby.Sso.LicenceService.Management
                     case CodeState.Exhausted: return "EXHAUSTED";
                     case CodeState.Unused: return "unused";
                     case CodeState.Void: return "void";
+                    case CodeState.Suspended: return "suspended";
                     default: return "active";
                 }
             }
@@ -229,6 +233,11 @@ namespace Emby.Sso.LicenceService.Management
             if (string.Equals(code.Status, CodeStatus.Void, StringComparison.Ordinal))
             {
                 return CodeState.Void;
+            }
+
+            if (string.Equals(code.Status, CodeStatus.Suspended, StringComparison.Ordinal))
+            {
+                return CodeState.Suspended;
             }
 
             if (string.Equals(code.Status, CodeStatus.Unpaid, StringComparison.Ordinal))

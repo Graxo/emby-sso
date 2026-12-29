@@ -213,6 +213,12 @@ CREATE TABLE IF NOT EXISTS codes (
             AddColumnIfMissing(connection, "codes", "voided_utc", "TEXT");
             AddColumnIfMissing(connection, "codes", "void_reason", "TEXT");
 
+            // A suspension is a hold the portal can lift again, kept apart
+            // from the void columns so that a code that was suspended and
+            // resumed does not read as one that was once refunded.
+            AddColumnIfMissing(connection, "codes", "suspended_utc", "TEXT");
+            AddColumnIfMissing(connection, "codes", "suspend_reason", "TEXT");
+
             // Codes a reseller system (the portal) manages through the vendor
             // API. vendor_ref is the reseller's own id for the sale; it is what
             // makes the vendor API idempotent, so it is unique where set and
@@ -535,6 +541,14 @@ CREATE TABLE IF NOT EXISTS webhook_events (
 
             if (!string.Equals(code.Status, CodeStatus.Active, StringComparison.Ordinal))
             {
+                // Suspended is said out loud: the customer holding the code is
+                // the one who can settle whatever the hold is about, and
+                // "not recognised" would send them hunting for a typo.
+                if (string.Equals(code.Status, CodeStatus.Suspended, StringComparison.Ordinal))
+                {
+                    return ActivationOutcome.Unknown(ActivationStatus.Suspended);
+                }
+
                 // Unpaid, or voided by a refund. The contract folds both into
                 // invalid_code, deliberately: the caller holding the code learns
                 // only that it is not usable, not the state of the vendor's
@@ -1167,13 +1181,51 @@ SELECT request_id, activation_id, licensee, server_id, issued_at_utc, expires_ut
             string voidReason,
             DateTimeOffset now)
         {
+            return UpsertVendorCode(
+                vendorRef,
+                codeHash,
+                licensee,
+                seats,
+                expiresUtc,
+                voided ? CodeStatus.Void : CodeStatus.Active,
+                voided ? voidReason : null,
+                now);
+        }
+
+        /// <summary>
+        /// The same, for any of the three states the portal can put a code in.
+        /// <paramref name="reason"/> belongs to the state: why it is void, or
+        /// why it is suspended; an active code has none.
+        ///
+        /// SUSPENDED IS A HOLD, NOT AN ENDING. Nothing is released and no seat
+        /// is freed: every server on the code is answered "revoked" at its next
+        /// check and refuses new single sign-ons, and setting the code back to
+        /// active brings all of them back with the licences they already hold.
+        /// </summary>
+        public VendorUpsertResult UpsertVendorCode(
+            string vendorRef,
+            string codeHash,
+            string licensee,
+            int seats,
+            DateTimeOffset expiresUtc,
+            string status,
+            string reason,
+            DateTimeOffset now)
+        {
             if (string.IsNullOrWhiteSpace(vendorRef))
             {
                 throw new ArgumentException("a vendor code needs a reference", nameof(vendorRef));
             }
 
-            var status = voided ? CodeStatus.Void : CodeStatus.Active;
-            var reason = voided ? (object)voidReason ?? DBNull.Value : DBNull.Value;
+            if (status != CodeStatus.Active && status != CodeStatus.Void && status != CodeStatus.Suspended)
+            {
+                throw new ArgumentException("'" + status + "' is not a state a vendor code can be put in", nameof(status));
+            }
+
+            var voided = status == CodeStatus.Void;
+            var suspended = status == CodeStatus.Suspended;
+            var voidReason = voided ? (object)reason ?? DBNull.Value : DBNull.Value;
+            var suspendReason = suspended ? (object)reason ?? DBNull.Value : DBNull.Value;
 
             using var connection = Open();
             using var transaction = connection.BeginTransaction(deferred: false);
@@ -1190,7 +1242,8 @@ SELECT request_id, activation_id, licensee, server_id, issued_at_utc, expires_ut
             {
                 read.Transaction = transaction;
                 read.CommandText =
-                    "SELECT code_hash, status, licensee, activations_allowed, expires_utc, void_reason "
+                    "SELECT code_hash, status, licensee, activations_allowed, expires_utc, "
+                    + "CASE WHEN status = 'suspended' THEN suspend_reason ELSE void_reason END "
                     + "FROM codes WHERE vendor_ref = $r;";
                 read.Parameters.AddWithValue("$r", vendorRef);
 
@@ -1220,8 +1273,8 @@ SELECT request_id, activation_id, licensee, server_id, issued_at_utc, expires_ut
                     transaction,
                     @"INSERT INTO codes
                         (code_hash, created_utc, status, licensee, activations_allowed, licence_days, expires_utc,
-                         source, vendor_ref, voided_utc, void_reason)
-                      VALUES ($h, $t, $s, $l, $a, 365, $e, 'vendor', $r, $v, $x);",
+                         source, vendor_ref, voided_utc, void_reason, suspended_utc, suspend_reason)
+                      VALUES ($h, $t, $s, $l, $a, 365, $e, 'vendor', $r, $v, $x, $u, $y);",
                     ("$h", codeHash),
                     ("$t", LicenceFormat.Iso(now)),
                     ("$s", status),
@@ -1230,7 +1283,9 @@ SELECT request_id, activation_id, licensee, server_id, issued_at_utc, expires_ut
                     ("$e", LicenceFormat.Iso(expiresUtc)),
                     ("$r", vendorRef),
                     ("$v", voided ? (object)LicenceFormat.Iso(now) : DBNull.Value),
-                    ("$x", reason));
+                    ("$x", voidReason),
+                    ("$u", suspended ? (object)LicenceFormat.Iso(now) : DBNull.Value),
+                    ("$y", suspendReason));
 
                 transaction.Commit();
 
@@ -1248,7 +1303,7 @@ SELECT request_id, activation_id, licensee, server_id, issued_at_utc, expires_ut
                 && string.Equals(currentExpires, expires, StringComparison.Ordinal)
                 && string.Equals(currentStatus, status, StringComparison.Ordinal)
                 && string.Equals(currentLicensee, licensee, StringComparison.Ordinal)
-                && (!voided || string.Equals(currentReason, voidReason, StringComparison.Ordinal)))
+                && ((!voided && !suspended) || string.Equals(currentReason, reason, StringComparison.Ordinal)))
             {
                 return VendorUpsertResult.Unchanged;
             }
@@ -1261,15 +1316,19 @@ SELECT request_id, activation_id, licensee, server_id, issued_at_utc, expires_ut
                 @"UPDATE codes
                      SET activations_allowed = $a, expires_utc = $e, status = $s, licensee = $l,
                          voided_utc = CASE WHEN $void = 0 THEN NULL ELSE COALESCE(voided_utc, $t) END,
-                         void_reason = $x
+                         void_reason = $x,
+                         suspended_utc = CASE WHEN $held = 0 THEN NULL ELSE COALESCE(suspended_utc, $t) END,
+                         suspend_reason = $y
                    WHERE vendor_ref = $r;",
                 ("$a", seats),
                 ("$e", expires),
                 ("$s", status),
                 ("$l", licensee),
                 ("$void", voided ? 1 : 0),
+                ("$held", suspended ? 1 : 0),
                 ("$t", LicenceFormat.Iso(now)),
-                ("$x", reason),
+                ("$x", voidReason),
+                ("$y", suspendReason),
                 ("$r", vendorRef));
 
             transaction.Commit();
@@ -2457,6 +2516,13 @@ SELECT c.id, c.code_hash, c.created_utc, c.status, c.licensee, c.activations_all
         public const string Unpaid = "unpaid";
         public const string Active = "active";
         public const string Void = "void";
+
+        /// <summary>
+        /// On hold by the vendor, and liftable: nothing activates and every
+        /// server on the code is answered "revoked" until it is active again.
+        /// Only the vendor API sets it.
+        /// </summary>
+        public const string Suspended = "suspended";
     }
 
     public sealed class CodeRow
@@ -2530,6 +2596,9 @@ SELECT c.id, c.code_hash, c.created_utc, c.status, c.licensee, c.activations_all
         UnknownCode,
         NotPaid,
         Void,
+
+        /// <summary>The vendor has the code on hold. Nothing is recorded and no seat is taken.</summary>
+        Suspended,
         Exhausted,
         AlreadyActivated,
         NewActivation,

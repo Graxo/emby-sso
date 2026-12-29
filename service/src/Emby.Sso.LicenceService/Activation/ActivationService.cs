@@ -285,6 +285,19 @@ namespace Emby.Sso.LicenceService.Activation
                         "That redemption code is not valid.",
                         TimeSpan.Zero);
 
+                case ActivationStatus.Suspended:
+                    _log.LogInformation(
+                        "activate REFUSED code={Tag} server={Server} client={Client} reason={Reason}",
+                        tag,
+                        serverId,
+                        clientKey,
+                        outcome.Status);
+
+                    return ActivationReply.Failure(
+                        ActivationError.LicenceSuspended,
+                        "That licence is suspended. Contact the vendor.",
+                        TimeSpan.Zero);
+
                 case ActivationStatus.Expired:
                     // invalid_code, because that is the refusal every plugin
                     // version understands, and what it tells the customer -
@@ -546,6 +559,13 @@ namespace Emby.Sso.LicenceService.Activation
     public static class ActivationError
     {
         public const string InvalidCode = "invalid_code";
+
+        /// <summary>
+        /// The code is real and on hold. A plugin up to 1.0.5 does not
+        /// know the word and shows its "refused, the log has the detail"
+        /// sentence, which is still a refusal.
+        /// </summary>
+        public const string LicenceSuspended = "licence_suspended";
         public const string CodeExhausted = "code_exhausted";
         public const string MalformedRequest = "malformed_request";
         public const string RateLimited = "rate_limited";

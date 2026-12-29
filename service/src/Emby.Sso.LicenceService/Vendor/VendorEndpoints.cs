@@ -95,16 +95,16 @@ namespace Emby.Sso.LicenceService.Vendor
                     return Bad(problem);
                 }
 
-                var voided = put.Status == "void";
-
                 var result = store.UpsertVendorCode(
                     vendorRef,
                     put.CodeHash,
                     put.Licensee,
                     put.Seats.Value,
                     put.ExpiresUtc.Value,
-                    voided,
-                    voided ? put.VoidReason : null,
+                    put.Status,
+                    put.Status == CodeStatus.Void ? put.VoidReason
+                        : put.Status == CodeStatus.Suspended ? put.SuspendReason
+                        : null,
                     clock.GetUtcNow());
 
                 log.LogInformation("vendor PUT {Ref}: {Outcome}", vendorRef, result);
@@ -352,7 +352,12 @@ namespace Emby.Sso.LicenceService.Vendor
                 return "expiresUtc";
             }
 
-            if (put.Status != "active" && put.Status != "void")
+            if (put.SuspendReason != null && put.SuspendReason.Length > MaximumVoidReasonLength)
+            {
+                return "suspendReason";
+            }
+
+            if (put.Status != CodeStatus.Active && put.Status != CodeStatus.Void && put.Status != CodeStatus.Suspended)
             {
                 return "status";
             }
@@ -463,6 +468,8 @@ namespace Emby.Sso.LicenceService.Vendor
             public string Status { get; set; }
 
             public string VoidReason { get; set; }
+
+            public string SuspendReason { get; set; }
         }
     }
 }

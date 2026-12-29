@@ -843,6 +843,7 @@ namespace Emby.Sso.LicenceService.Admin
                     return "attention";
 
                 case CodeState.Void:
+                case CodeState.Suspended:
                     return "gone";
 
                 default:
