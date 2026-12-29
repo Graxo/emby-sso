@@ -8,74 +8,77 @@ comes from one signed statement — a *release manifest* — that says: this
 version, this file's SHA-256, at this address. Nothing else can produce that
 offer, and nothing installs without one.
 
-Making that statement is the last step of a release, and it is the only step
-the build pipeline does not do: one command on the machine that holds the key.
-
-!!! note "The licence tool is not in this repository"
-
-    Every `tools/Emby.Sso.LicenceTool/...` command below is run in the tool's
-    own checkout, on the machine that holds the key. The tool mints licences
-    and signs releases, so it is not published with the plugin - it lives with
-    the keys and nowhere else.
+Making that statement is the last step of a release, and the tag's pipeline
+does it by itself: the `sign-release` job signs the build that pipeline just
+made and publishes it on the licence service.
 
 ## Where everything lives
 
-Four things, on purpose kept apart. The point of the arrangement is the last
-column: no single machine can both mint licences and ship code.
+The point of the arrangement is the last column: nothing that answers the
+internet, and nothing that runs builds, holds the key that ships code.
 
 | What | Where | Holds |
 | --- | --- | --- |
 | **The licence service** | `https://license.koper.cloud` | The customer list, the redemption codes, and the **licence** key. Answers the internet. |
-| **The licence key** | The vendor's personal machine, and a copy mounted into the service | Signs licences. Stolen, it costs sales. |
-| **The release key** | A second machine, which is not the licence machine and not a server | Signs code. Stolen, it owns every customer's media server. |
-| **The build pipeline** | GitLab CI | Neither key. It builds, checksums and publishes; it cannot make anything install anywhere. |
+| **The licence key** | Mounted into the licence service | Signs licences. Stolen, it costs sales. |
+| **The release key** | OpenBao's transit engine, as `emby-release`. Imported once, not exportable | Signs code. Stolen, it owns every customer's media server - which is why it can only be *used*, never read. |
+| **The build pipeline** | GitLab CI | Neither key. On a protected tag it may ask OpenBao for one signature. |
 
 The concrete host names are in the repository's private runbook, not here.
 
 !!! warning "The two keys are not interchangeable"
 
-    The **licence key** signs licences and may live on the licence service. The
-    **release key** signs code and must not. They are separate keypairs whose
-    private files have the **same filename** and differ only by directory — so
-    every release command names its directory explicitly, and the wrapper
-    refuses to hand you a manifest signed by the wrong one.
+    The **licence key** signs licences and lives with the licence service. The
+    **release key** signs code and must not. A manifest signed with the licence
+    key verifies nowhere: the licence service refuses it, and so does every
+    plugin.
 
-## Why the pipeline does not sign
-
-A key in a CI variable is a key held by every runner, every job, everyone who
-can push a branch, and every dependency any job restores. Masking hides it from
-the log; it does not hide it from the job.
-
-A release manifest authorises code to install itself on every licensed server,
-so that key stays on one machine you control. Everything up to the signature
-*is* automated: the pipeline builds, stamps the version, computes the checksum,
-publishes the file, and prints the exact command to sign it.
-
-## Every release: one command
-
-Push the version's tag (`v1.0.6`), then, on the release machine:
+## Every release: push the tag
 
 ```bash
-tools/Emby.Sso.LicenceTool/release.sh 1.0.6
+git tag -a v1.0.6 -m "v1.0.6: what changed"
+git push origin v1.0.6
 ```
 
-That is the whole release. The script waits for the tag's pipeline to publish
-the build, downloads it from the package registry, checks it against the
-checksum the pipeline published, signs it with the release key, posts the pair
-to the licence service's `POST /v1/release`, and reads the public download's
-checksum back to confirm the service serves exactly the file it signed.
+That is the whole release. The pipeline tests, audits the dependencies, builds,
+publishes the file to the package registry and creates the GitLab Release, and
+then `sign-release` (`ci/sign-release.sh`):
 
-It refuses, before anything is published, if the file disagrees with the
-pipeline's checksum, and it throws the manifest away if the key it used is not
-the release key the plugin trusts. That is the mistake it exists to catch:
-signing with the licence key produces a manifest that verifies everywhere
-except on a customer's server.
+1. takes the build job's `Emby.Sso.dll` and checks it against that job's
+   checksum;
+2. logs in to OpenBao with the job's own ID token and has the manifest signed;
+3. posts the file and the manifest to the licence service's `POST /v1/release`;
+4. reads the manifest and the public download back, and fails unless the
+   service serves exactly the file that was signed for.
 
-**What the release machine needs**, besides the key and Docker: a GitLab token
-that can only *read* the package registry - a project access token with
-`read_api`, or a deploy token with `read_package_registry` - in
-`~/.config/emby-sso/gitlab-token` (or `GITLAB_TOKEN`). It needs no password for
-the licence service and no cluster access.
+Watch the job once it is green: its last lines name the version and say the
+service serves it.
+
+### Who can release
+
+Whoever may push a **protected** `v*` tag. That is the whole access control, so
+it is worth knowing exactly what stands behind it:
+
+- The job carries no secret. GitLab mints an ID token for it that states the
+  project, the ref, whether the ref is protected, and the environment. A job
+  cannot choose those claims.
+- OpenBao's role `emby-sso-release-signing` accepts that token only from this
+  project (by numeric id), on a protected tag, in the environment
+  `release-signing`. A branch pipeline, a merge request, a fork and an
+  unprotected tag are refused.
+- What it hands back lives ten minutes and can do one thing: have something
+  signed with `emby-release`. It cannot read the key; nobody can.
+
+`v*` must therefore be a protected tag (**Settings → Repository → Protected
+tags**, *Allowed to create: Maintainers*). If it is not, the job fails at the
+login with a message that says so, and nothing is signed.
+
+What this arrangement does **not** protect against is the pipeline itself: the
+job signs whatever the build job produced, so a dependency that tampers with
+the build, or a compromised runner that executes this job, gets a real
+signature for it. That was equally true when a person signed the pipeline's
+output by hand without rebuilding it. The dependency audit and the pinned SDK
+image are what stand in front of that.
 
 ### Why publishing needs no password
 
@@ -84,26 +87,19 @@ runs the same check: the manifest must verify against the release public key,
 name a version newer than the one published, point at this service's download
 address, and the file must hash to what it was signed for. Anything else is
 refused and nothing is stored. The signature *is* the credential - nobody
-without the release key can produce a pair it accepts - and a password in front
-of it would add a second secret to the key machine while guarding nothing the
-signature does not. It is rate-limited, capped at 32 MB, and recorded in the
-admin audit.
+who cannot have OpenBao sign can produce a pair it accepts. It is rate-limited,
+capped at 32 MB, and recorded in the admin audit.
 
-What it cannot tell apart is a manifest you signed and meant to hold back. So
-the script never leaves one lying around: it signs and publishes in one go.
+### If the job fails, or to release again
 
-### Without a token, or to publish by hand
+Re-run `sign-release` from the pipeline page. It is safe to run twice: a
+version that is already published with this exact file is left alone, and the
+same version with a *different* file is refused - cut a new version instead of
+moving a tag.
 
-Download `Emby.Sso.dll` from the GitLab release and pass it with the pipeline's
-checksum:
-
-```bash
-tools/Emby.Sso.LicenceTool/release.sh 1.0.6 ~/Downloads/Emby.Sso.dll 9f86d081...
-```
-
-With `PUBLISH=no` the script only signs, and leaves the DLL and the manifest in
-your home directory for the admin page (**Release**: choose the file, paste the
-manifest, press **Publish**), which runs the same checks.
+The admin page's **Release** form (choose the file, paste the manifest, press
+**Publish**) still exists and runs the same checks, for a manifest signed some
+other way.
 
 ## Why the service hosts the file
 
@@ -125,30 +121,35 @@ for what they served.
 
 ## Once, before the first release
 
-### Generate the release key
+### The release key
 
-On the machine that will hold it, in its own directory — not the licence key's:
-
-```bash
-LICENCE_KEY_DIR="$HOME/emby-sso-release" \
-  tools/Emby.Sso.LicenceTool/licencetool.sh keygen --out /keys
-```
-
-It prints the **public** JWK as one line and writes the private half to
-`$HOME/emby-sso-release/licence-signing-key.private.json`. Never paste the
-private half anywhere. Back that directory up the way you back up the licence
-key.
+The release key was generated once, offline, and imported into OpenBao's
+transit engine as `emby-release` (bring-your-own-key import). An imported key
+cannot be exported again and is not rotated by accident; OpenBao only ever
+signs with it. Its public half is what the next two steps use. If a copy of
+the private half still exists outside OpenBao, it is a second way to ship code
+that none of the controls above cover: destroy it, or keep it offline as the
+break-glass copy and know where it is.
 
 ### Compile the public half into the plugin
 
-Add the printed JWK to `TrustedJwks` in
-`src/Emby.Sso/Protocol/ReleasePublicKey.cs`, and put its key id in
-`release.sh`'s `EXPECTED_KEY_ID`. Commit, and cut a release the normal way.
+The public JWK is in `TrustedJwks` in
+`src/Emby.Sso/Protocol/ReleasePublicKey.cs`, and its key id is
+`RELEASE_KEY_ID` in `ci/sign-release.sh` - the `kid` every manifest carries.
 
 A plugin that does not carry the key cannot be offered an update by anybody,
 including you. This is the same trusted-set arrangement as the licence key, so
 rotation works the same way — see [Rotating and revoking a signing
 key](key-rotation.md).
+
+### Let the pipeline ask for signatures
+
+Two things, both outside this repository:
+
+- OpenBao: the JWT role `emby-sso-release-signing`, bound to this project, a
+  protected tag and the environment `release-signing`, with the policy that
+  allows `transit/sign/emby-release` and nothing else.
+- GitLab: `v*` as a protected tag, *Allowed to create: Maintainers*.
 
 ### Tell the licence service the public half
 
@@ -167,7 +168,7 @@ and that check is the real one — but a manifest signed with the wrong key
 should be caught on your screen rather than by every customer at once.
 
 `LICENCE_PUBLIC_BASE_URL` is how the service knows what address to serve the
-file from, and therefore what `release.sh` signs for. Without it the service
+file from, and therefore what the pipeline signs for. Without it the service
 hosts nothing.
 
 ## What happens after you publish
@@ -188,9 +189,13 @@ licence service, cannot downgrade anybody.
 
 ## If something is wrong
 
-**`release.sh` says it was signed with the wrong key.** The directory it used
-holds the licence key, not the release key. Nothing usable was produced. Check
-`RELEASE_KEY_DIR`.
+**`sign-release` says OpenBao refused this job.** The tag is not protected, or
+the job ran somewhere the role does not accept. Nothing was signed. Protect
+`v*` and push the tag again.
+
+**`sign-release` says the service refused the release.** The message from the
+service follows it and names the reason; the entries below are the usual ones.
+Nothing was stored.
 
 **The Release page says it has no release public key.**
 `LICENCE_RELEASE_PUBLIC_KEYS` is unset or unparseable. The service keeps
@@ -198,12 +203,12 @@ serving whatever manifest was already stored and refuses new ones until it is
 set.
 
 **The Release page says the file is not the one the manifest was signed for.**
-Two builds of the same name. The manifest is for the file `release.sh` hashed;
+Two builds of the same name. The manifest is for the file the pipeline built;
 upload that one.
 
 **The Release page says the manifest points somewhere else.** It was signed for
 a different address — usually because `LICENCE_SERVICE` was set, or
-`LICENCE_PUBLIC_BASE_URL` changed after signing. Sign it again.
+`LICENCE_PUBLIC_BASE_URL` changed after signing. Re-run `sign-release`.
 
 **Nobody is offered the update.** Check, in order: that the version is genuinely
 newer than what servers run; that `/v1/release` returns the manifest; and that

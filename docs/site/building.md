@@ -33,8 +33,9 @@ build the DLL with that version, check it, and publish it as a GitLab release
 with its checksum, `LICENSE` and `THIRD-PARTY-NOTICES`. The annotated tag's
 message becomes the release notes.
 
-The update button in the plugin only offers a release after the vendor has
-signed it separately; see `service/docs/signing-a-release.md`.
+The update button in the plugin only offers a release that carries the
+vendor's signature, which the last job of that pipeline obtains; see
+`service/docs/signing-a-release.md`.
 
 ## This documentation
 
