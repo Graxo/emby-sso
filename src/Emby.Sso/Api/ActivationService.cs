@@ -11,16 +11,17 @@ namespace Emby.Sso.Api
     /// The two configuration-page endpoints that let an administrator buy a
     /// licence and redeem the code they get back.
     ///
-    /// A SEPARATE SERVICE FROM <see cref="SsoService"/>, DELIBERATELY. The one
-    /// rule this feature must not break is that the activation network call
-    /// never lands on a sign-in path: it happens once, when a human presses
-    /// Activate, and if the vendor's service is unreachable - or shut down for
-    /// good - sign-ins must be completely unaffected, because the licence check
-    /// is offline forever after activation. Putting these endpoints in their own
-    /// service, with their own HTTP client
-    /// (<c>SsoRuntime.ActivationHttp</c>), makes that structural rather than a
-    /// promise: there is no call path from <c>LicenceGate</c>,
+    /// A SEPARATE SERVICE FROM <see cref="SsoService"/>, DELIBERATELY. The
+    /// ACTIVATION call - the one that carries the redemption code - never lands
+    /// on a sign-in path: it happens when a human presses Activate and at no
+    /// other time. Putting these endpoints in their own service, with their own
+    /// HTTP client (<c>SsoRuntime.ActivationHttp</c>), makes that structural
+    /// rather than a promise: there is no call path from <c>LicenceGate</c>,
     /// <c>SsoService</c> or <c>SsoCredentialValidator</c> into this file.
+    ///
+    /// The licence is no longer offline forever after activation, though: it
+    /// has to be confirmed by the licensing service at least every 30 days.
+    /// See <c>Protocol.LicenceLease</c>.
     ///
     /// Both routes are <c>[Authenticated(Roles = "Admin")]</c> on the request
     /// DTO - see <see cref="SsoActivationInfo"/> for how that was verified.
@@ -48,31 +49,49 @@ namespace Emby.Sso.Api
             // is being refused, which is the one disagreement that would send an
             // operator looking in the wrong place.
             var configuration = SsoRuntime.Configuration;
+            var now = DateTimeOffset.UtcNow;
+            var verdict = await SsoRuntime.EvaluateLicenceAsync(now).ConfigureAwait(false);
 
-            var status = await LicenceCheck.EvaluateAsync(
-                configuration?.LicenceKey,
-                LicencePublicKey.TrustedJwks,
-                SsoRuntime.ServerId,
-                DateTimeOffset.UtcNow).ConfigureAwait(false);
+            // An administrator looking at a licence the vendor's word is
+            // holding back is the moment to ask again - it is what they opened
+            // the page to find out. Rate-limited, and never on a licence that
+            // is in order, so an ordinary page load still contacts nobody.
+            if (verdict.WorthAsking)
+            {
+                await SsoRuntime.RefreshLeaseAsync(PageRecheckInterval).ConfigureAwait(false);
 
-            var licensed = LicenceCheck.Permits(status.Outcome);
+                configuration = SsoRuntime.Configuration;
+                now = DateTimeOffset.UtcNow;
+                verdict = await SsoRuntime.EvaluateLicenceAsync(now).ConfigureAwait(false);
+            }
+
+            var licensed = verdict.Admits;
+            var lease = verdict.Lease;
 
             return new ActivationInfoResult
             {
                 ServerId = SsoRuntime.ServerId ?? string.Empty,
                 BuyUrl = SsoRuntime.BuyUrl() ?? string.Empty,
                 Licensed = licensed,
-                Status = Describe(status.Outcome),
+                Status = Describe(verdict),
                 ActivationsUsed = configuration?.ActivationsUsed ?? 0,
                 ActivationsAllowed = configuration?.ActivationsAllowed ?? 0,
-                ExpiresUtc = licensed && status.ExpiresAt.HasValue
-                    ? status.ExpiresAt.Value.UtcDateTime.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture)
-                    : string.Empty,
+                ExpiresUtc = licensed && verdict.Status.ExpiresAt.HasValue ? Day(verdict.Status.ExpiresAt.Value) : string.Empty,
+                ConfirmedUtc = licensed && lease.ConfirmedAt.HasValue ? Day(lease.ConfirmedAt.Value) : string.Empty,
+                ConfirmBeforeUtc = licensed && lease.ConfirmBefore.HasValue ? Day(lease.ConfirmBefore.Value) : string.Empty,
+                ConfirmationOverdue = licensed && lease.State == LeaseState.Aging,
             };
         }
 
+        private static readonly TimeSpan PageRecheckInterval = TimeSpan.FromMinutes(1);
+
+        private static string Day(DateTimeOffset value)
+        {
+            return value.UtcDateTime.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        }
+
         /// <summary>
-        /// The outcome as a phrase for the configuration page.
+        /// The verdict as a phrase for the configuration page.
         ///
         /// Short, and written for somebody deciding what to do next rather than
         /// for a support thread. The log already carries the detail, and this is
@@ -83,9 +102,26 @@ namespace Emby.Sso.Api
         /// A default that reads as a refusal, like every other decision here: an
         /// outcome nobody updated this for must not print as if it were fine.
         /// </summary>
-        private static string Describe(LicenceOutcome outcome)
+        private static string Describe(LicenceVerdict verdict)
         {
-            switch (outcome)
+            if (verdict.Suspended)
+            {
+                return "Suspended by the vendor - contact support. Nothing needs re-activating";
+            }
+
+            if (verdict.Withdrawn)
+            {
+                return "Withdrawn by the vendor";
+            }
+
+            if (verdict.Lapsed)
+            {
+                return "Not confirmed by the licensing service for more than "
+                    + ((int)LicenceLease.Period.TotalDays).ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    + " days - check that this server can reach it";
+            }
+
+            switch (verdict.Status.Outcome)
             {
                 case LicenceOutcome.Valid:
                     return "Active";
@@ -178,8 +214,8 @@ namespace Emby.Sso.Api
             }
 
             _logger.Info(
-                "SSO licence activated for this server ({0}). Nothing further is contacted: the licence "
-                + "check is offline from here on.",
+                "SSO licence activated for this server ({0}). From here on the daily check confirms it with "
+                + "the licensing service; it has to be confirmed at least every 30 days.",
                 LogSafeText.Flatten(result.LogDetail));
 
             return new ActivationResponse
@@ -233,6 +269,10 @@ namespace Emby.Sso.Api
                 // next daily check happened to run.
                 plugin.Configuration.LicenceRevoked = false;
                 plugin.Configuration.LicenceCheckedUtc = string.Empty;
+
+                // A kept answer is about the licence it was asked about, never
+                // this new one, whose own issue date starts a fresh lease.
+                plugin.Configuration.LicenceLease = string.Empty;
 
                 // Only when the service actually said. A null here means it did
                 // not report them, and overwriting a previous, real pair with

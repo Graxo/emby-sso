@@ -103,6 +103,18 @@ namespace Emby.Sso.Api
         public int ActivationsUsed { get; set; }
 
         public int ActivationsAllowed { get; set; }
+
+        /// <summary>
+        /// When the licensing service last confirmed this licence, and the day
+        /// by which it has to do so again, both yyyy-MM-dd and only when
+        /// licensed. See <c>Protocol.LicenceLease</c>.
+        /// </summary>
+        public string ConfirmedUtc { get; set; }
+
+        public string ConfirmBeforeUtc { get; set; }
+
+        /// <summary>True when the daily check has not been getting through for a week or more.</summary>
+        public bool ConfirmationOverdue { get; set; }
     }
 
     /// <summary>The answer to an Activate press.</summary>

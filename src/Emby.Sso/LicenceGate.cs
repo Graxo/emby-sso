@@ -29,6 +29,12 @@ namespace Emby.Sso
     /// that makes a licensing failure more punitive than that is a change away
     /// from the agreed behaviour, not a tightening of it.
     ///
+    /// WHAT IS REFUSED, in the order it is tested: a licence that is missing,
+    /// forged, expired or for another server (<see cref="LicenceCheck"/>); one
+    /// the vendor has suspended or withdrawn; and one the vendor has not
+    /// confirmed for 30 days (<see cref="LicenceLease"/>). All of them cost
+    /// the same and nothing more.
+    ///
     /// The refusal is deliberately legible - see <see cref="SsoErrors
     /// .LicenceInvalid"/>. Every other refusal in this plugin is vague on
     /// purpose; this one is the exception, because the person who can fix it is
@@ -57,43 +63,28 @@ namespace Emby.Sso
         public static async Task<string> RefusalAsync(ILogger logger, string door)
         {
             var now = DateTimeOffset.UtcNow;
+            var verdict = await SsoRuntime.EvaluateLicenceAsync(now).ConfigureAwait(false);
 
-            // One read of each, so a settings save racing this call cannot have
-            // the check and the log line disagree about what was checked.
-            var configuration = SsoRuntime.Configuration;
-            var status = await LicenceCheck.EvaluateAsync(
-                configuration?.LicenceKey,
-                LicencePublicKey.TrustedJwks,
-                SsoRuntime.ServerId,
-                now).ConfigureAwait(false);
-
-            // A licence the vendor has withdrawn. Checked BEFORE the licence
-            // itself is judged valid, because a revoked licence is still a
-            // perfectly well-formed one - the signature and the expiry say
-            // nothing about a refund.
+            // About to refuse for a reason the licensing service could have
+            // changed its mind about - a lease that ran out, a hold that may
+            // have been lifted, an expired licence that may have been renewed.
+            // Ask once before saying no, so that paying or being resumed takes
+            // effect at the next sign-in rather than at the next daily check.
             //
-            // It behaves exactly like an expired licence and not one bit more:
-            // new single sign-ons stop, sessions already open carry on, and
-            // Emby's own accounts are untouched. Nothing is disabled or deleted.
-            //
-            // This flag is only ever set by a current, correctly signed answer
-            // naming this server and this licence. Every other outcome of the
-            // daily check - unreachable, unsigned, stale, about another server -
-            // leaves it alone. See Protocol.LicenceStatusCheck.
-            if (configuration?.LicenceRevoked == true && LicenceCheck.Permits(status.Outcome))
+            // THIS IS THE ONE NETWORK CALL ON A SIGN-IN PATH, and it is only
+            // ever made by a sign-in that was going to be refused anyway. A
+            // server whose licence is in order never reaches it.
+            if (verdict.WorthAsking)
             {
-                logger.Error(
-                    "SSO refused at {0}: this server's licence has been withdrawn by the vendor. "
-                    + "This server's id is {1}. Existing sessions are unaffected and Emby's own accounts still "
-                    + "sign in normally. If this is unexpected, contact the vendor - a refund or a chargeback is "
-                    + "the usual reason.",
-                    door,
-                    LogSafeText.Flatten(SsoRuntime.ServerId));
+                await SsoRuntime.RefreshLeaseAsync(RefusalRecheckInterval).ConfigureAwait(false);
 
-                return SsoErrors.LicenceInvalid;
+                now = DateTimeOffset.UtcNow;
+                verdict = await SsoRuntime.EvaluateLicenceAsync(now).ConfigureAwait(false);
             }
 
-            if (!LicenceCheck.Permits(status.Outcome))
+            var status = verdict.Status;
+
+            if (!verdict.LicenceValid)
             {
                 // Error, and specific. This is the one refusal in the plugin
                 // whose cause is not a secret, and an operator who cannot tell
@@ -116,12 +107,114 @@ namespace Emby.Sso
                 return SsoErrors.LicenceInvalid;
             }
 
+            // The licence is well-formed and in date from here on; what follows
+            // is the vendor's word about it. A withdrawn licence is still a
+            // perfectly valid token - the signature and the expiry say nothing
+            // about a refund.
+            //
+            // Each of these behaves exactly like an expired licence and not one
+            // bit more: new single sign-ons stop, sessions already open carry
+            // on, and Emby's own accounts are untouched. Nothing is disabled or
+            // deleted.
+            if (verdict.Suspended)
+            {
+                logger.Error(
+                    "SSO refused at {0}: this server's licence has been SUSPENDED by the vendor. "
+                    + "This server's id is {1}. Nothing needs reinstalling or re-activating: when the vendor "
+                    + "lifts the suspension, single sign-on resumes by itself at the next sign-in. Existing "
+                    + "sessions are unaffected and Emby's own accounts still sign in normally. Contact the vendor.",
+                    door,
+                    LogSafeText.Flatten(SsoRuntime.ServerId));
+
+                return SsoErrors.LicenceInvalid;
+            }
+
+            if (verdict.Withdrawn)
+            {
+                logger.Error(
+                    "SSO refused at {0}: this server's licence has been withdrawn by the vendor. "
+                    + "This server's id is {1}. Existing sessions are unaffected and Emby's own accounts still "
+                    + "sign in normally. If this is unexpected, contact the vendor - a refund or a chargeback is "
+                    + "the usual reason.",
+                    door,
+                    LogSafeText.Flatten(SsoRuntime.ServerId));
+
+                return SsoErrors.LicenceInvalid;
+            }
+
+            if (verdict.Lapsed)
+            {
+                logger.Error(
+                    "SSO refused at {0}: the licensing service has not confirmed this server's licence for more "
+                    + "than {1} days (last confirmed {2}), and it could not be reached just now either. The "
+                    + "licence itself is fine. Make sure this server can reach the licensing service over HTTPS "
+                    + "- single sign-on resumes by itself at the first sign-in after it can. This server's id is "
+                    + "{3}. Existing sessions are unaffected and Emby's own accounts still sign in normally.",
+                    door,
+                    (int)LicenceLease.Period.TotalDays,
+                    verdict.Lease.ConfirmedAt.HasValue ? Day(verdict.Lease.ConfirmedAt.Value) : "never",
+                    LogSafeText.Flatten(SsoRuntime.ServerId));
+
+                return SsoErrors.LicenceInvalid;
+            }
+
+            if (verdict.Lease.State == LeaseState.Aging)
+            {
+                // The daily task is off or not getting through. Ask from here,
+                // in the background and at most hourly, so a server whose
+                // operator never looks at the task list still renews its lease
+                // weeks before it runs out. Not awaited: this sign-in is
+                // admitted on the lease it has.
+                _ = SsoRuntime.RefreshLeaseAsync(AgingRecheckInterval);
+
+                WarnAboutLease(logger, verdict.Lease, now);
+            }
+
             if (status.Outcome == LicenceOutcome.ExpiringSoon)
             {
                 WarnAboutExpiry(logger, status, now);
             }
 
             return null;
+        }
+
+        /// <summary>
+        /// How often a sign-in that is about to be refused may ask the
+        /// licensing service first. Short enough that a lifted suspension is
+        /// felt within minutes, long enough that an unreachable service costs
+        /// one sign-in in five minutes its timeout and the rest nothing.
+        /// </summary>
+        private static readonly TimeSpan RefusalRecheckInterval = TimeSpan.FromMinutes(5);
+
+        /// <summary>How often an ageing lease is re-asked in the background.</summary>
+        private static readonly TimeSpan AgingRecheckInterval = TimeSpan.FromHours(1);
+
+        private static DateTimeOffset _lastLeaseWarning = DateTimeOffset.MinValue;
+
+        private static void WarnAboutLease(ILogger logger, LicenceLease lease, DateTimeOffset now)
+        {
+            lock (WarningLock)
+            {
+                if (now - _lastLeaseWarning < ExpiryWarningInterval)
+                {
+                    return;
+                }
+
+                _lastLeaseWarning = now;
+            }
+
+            logger.Warn(
+                "SSO plugin licence was last confirmed by the licensing service on {0} and has to be confirmed "
+                + "again before {1}. The daily check is not getting through: see that the scheduled task "
+                + "'Check the SSO plugin licence and for updates' runs and that this server can reach the "
+                + "licensing service. If it is not confirmed by then, NEW single sign-ons stop until it is.",
+                Day(lease.ConfirmedAt.Value),
+                Day(lease.ConfirmBefore.Value));
+        }
+
+        private static string Day(DateTimeOffset value)
+        {
+            return value.UtcDateTime.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
         }
 
         private static void WarnAboutExpiry(ILogger logger, LicenceStatus status, DateTimeOffset now)

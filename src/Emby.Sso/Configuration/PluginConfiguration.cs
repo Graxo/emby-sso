@@ -97,9 +97,13 @@ namespace Emby.Sso.Configuration
         ///
         /// FALSE IS THE ONLY SAFE DEFAULT and it is what every failure produces.
         /// This is set true only by a current, correctly signed answer naming
-        /// this server and this licence - see Protocol.LicenceStatusCheck - so a
-        /// server that cannot reach the vendor, or reaches something pretending
-        /// to be the vendor, keeps working.
+        /// this server and this licence - see Protocol.LicenceStatusCheck - so
+        /// something pretending to be the vendor cannot switch a server off.
+        ///
+        /// It predates <see cref="LicenceLease"/>, which holds the signed
+        /// answer itself and is what cannot be edited away; this flag is kept
+        /// and still honoured so that a server withdrawn under an older build
+        /// stays withdrawn across the upgrade.
         ///
         /// It is cleared by a successful activation, because activating is the
         /// vendor issuing a licence and that settles the question.
@@ -108,12 +112,26 @@ namespace Emby.Sso.Configuration
 
         /// <summary>
         /// When the last daily check got a signed answer, as
-        /// yyyy-MM-ddTHH:mm:ssZ, or empty if it never has. Only used to tell an
-        /// operator how current the answer is; nothing is enforced on it,
-        /// because enforcing on staleness would turn the vendor's downtime into
-        /// the customer's outage.
+        /// yyyy-MM-ddTHH:mm:ssZ, or empty if it never has. Informational only:
+        /// it is a date in a file anybody can edit, so nothing is decided from
+        /// it. What is enforced is <see cref="LicenceLease"/>.
         /// </summary>
         public string LicenceCheckedUtc { get; set; } = string.Empty;
+
+        /// <summary>
+        /// The licensing service's last signed answer about
+        /// <see cref="LicenceKey"/>, exactly as it arrived: the proof that the
+        /// vendor still stood behind this licence at that moment, or that it
+        /// had withdrawn or suspended it.
+        ///
+        /// A licence has to be confirmed at least every 30 days - see
+        /// Protocol.LicenceLease - and this is what a confirmation is. It is
+        /// verified again every time it is read, against the keys compiled into
+        /// this build, this server's id and this licence, so nothing typed here
+        /// by hand can stand in for it. Empty is normal for a licence younger
+        /// than 30 days, which is covered by its own issue date.
+        /// </summary>
+        public string LicenceLease { get; set; } = string.Empty;
 
         /// <summary>
         /// An override for the vendor's activation service, for testing a

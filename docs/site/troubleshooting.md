@@ -49,8 +49,10 @@ Also check that Issuer URL, Client ID and Emby public URL are filled in.
 
 ### "Single sign-on is unavailable: this server's SSO plugin licence is missing, invalid or expired."
 
-The licence is not valid. The settings page shows why. See
-[Licensing](licensing.md#when-the-licence-is-missing-expired-or-invalid).
+The licence is not valid, has been suspended or withdrawn, or has not been
+confirmed by the licensing service for more than 30 days (check that Emby can
+reach `https://license.koper.cloud`). The settings page shows which. See
+[Licensing](licensing.md#when-the-licence-is-missing-expired-withdrawn-or-not-confirmed).
 
 ### "The sign-in provider could not be reached."
 

@@ -220,15 +220,96 @@ namespace Emby.Sso
         }
 
         /// <summary>
-        /// The daily licence check. Returns true when something was written to
-        /// the configuration, so the caller can log the change rather than the
-        /// no-op.
+        /// Everything that decides whether this server may sign somebody in on
+        /// its licence, judged once: the licence itself, the legacy withdrawal
+        /// flag, and the lease. The sign-in gate and the configuration page
+        /// both ask here, so the page cannot say Active while a sign-in is
+        /// being refused.
+        /// </summary>
+        public static async Task<LicenceVerdict> EvaluateLicenceAsync(DateTimeOffset now)
+        {
+            // One read, so a settings save racing this call cannot have the
+            // licence and the lease come from two different configurations.
+            var configuration = Configuration;
+
+            var status = await LicenceCheck.EvaluateAsync(
+                configuration?.LicenceKey,
+                LicencePublicKey.TrustedJwks,
+                ServerId,
+                now).ConfigureAwait(false);
+
+            if (!LicenceCheck.Permits(status.Outcome))
+            {
+                return new LicenceVerdict(status, null, false);
+            }
+
+            var lease = await LicenceLease.EvaluateAsync(
+                configuration.LicenceLease,
+                configuration.LicenceKey,
+                status.IssuedAt,
+                LicencePublicKey.TrustedJwks,
+                ServerId,
+                now).ConfigureAwait(false);
+
+            return new LicenceVerdict(status, lease, configuration.LicenceRevoked);
+        }
+
+        private static readonly SemaphoreSlim LeaseRefreshLock = new SemaphoreSlim(1, 1);
+        private static DateTimeOffset _lastLeaseRefresh = DateTimeOffset.MinValue;
+
+        /// <summary>
+        /// Asks the licensing service now, outside the daily task - unless it
+        /// was already asked less than <paramref name="minimumInterval"/> ago.
         ///
-        /// FAILS OPEN IN EVERY DIRECTION. No licence, no server id, no network,
-        /// an unsigned answer, an answer about another server - all of them
-        /// leave the configuration exactly as it was. Only a correctly signed
-        /// revocation sets the flag, and only a correctly signed valid or
-        /// unknown clears it.
+        /// One at a time, and counted from the last ATTEMPT rather than the
+        /// last success: when the service is unreachable, one sign-in in the
+        /// interval waits for the timeout and the rest are answered at once
+        /// from what is stored. Never throws; the caller re-evaluates the
+        /// licence afterwards either way.
+        /// </summary>
+        public static async Task RefreshLeaseAsync(TimeSpan minimumInterval)
+        {
+            try
+            {
+                await LeaseRefreshLock.WaitAsync().ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                return;
+            }
+
+            try
+            {
+                var now = DateTimeOffset.UtcNow;
+
+                if (now - _lastLeaseRefresh < minimumInterval)
+                {
+                    return;
+                }
+
+                _lastLeaseRefresh = now;
+
+                await CheckLicenceStatusAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // No answer. Nothing changes.
+            }
+            finally
+            {
+                LeaseRefreshLock.Release();
+            }
+        }
+
+        /// <summary>
+        /// The licence check against the vendor: the daily task's, and the one
+        /// the gate makes itself when a lease is running out.
+        ///
+        /// NO ANSWER CHANGES NOTHING. No licence, no server id, no network, an
+        /// unsigned answer, an answer about another server - all of them leave
+        /// the configuration exactly as it was. Only a correctly signed answer
+        /// is stored, and it is stored whole, because the signed token is what
+        /// <see cref="LicenceLease"/> counts from.
         /// </summary>
         public static async Task<LicenceStatusAnswer> CheckLicenceStatusAsync(CancellationToken cancellationToken)
         {
@@ -285,14 +366,32 @@ namespace Emby.Sso
                 {
                     plugin.Configuration.LicenceKey = answer.RenewedLicence.Trim();
                 }
-                else if (answer.Renewal.Accepted)
+                else if (!string.Equals(plugin.Configuration.LicenceKey, licence, StringComparison.Ordinal))
                 {
-                    // Reported by the task as a refusal, so the drop is logged.
-                    answer.Renewal = LicenceRenewal.Superseded();
+                    // The licence was replaced while this ran (an activation,
+                    // or a save). This answer is about one this server no
+                    // longer holds, so none of it is stored.
+                    if (answer.Renewal.Accepted)
+                    {
+                        answer.Renewal = LicenceRenewal.Superseded();
+                    }
+
+                    return answer;
                 }
+            }
+            else if (!string.Equals(plugin.Configuration.LicenceKey, licence, StringComparison.Ordinal))
+            {
+                return answer;
             }
 
             plugin.Configuration.LicenceRevoked = revoked;
+
+            // The token is about the licence that was asked about. When that
+            // was just replaced by a renewal the token no longer matches it and
+            // is dropped: the renewed licence's own issue date starts its lease.
+            plugin.Configuration.LicenceLease = answer.Renewal != null && answer.Renewal.Accepted
+                ? string.Empty
+                : answer.Token ?? string.Empty;
             plugin.Configuration.LicenceCheckedUtc =
                 DateTimeOffset.UtcNow.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
 

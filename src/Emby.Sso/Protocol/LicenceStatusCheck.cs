@@ -38,6 +38,34 @@ namespace Emby.Sso.Protocol
         /// reaching here.
         /// </summary>
         Unknown = 3,
+
+        /// <summary>
+        /// The vendor has put this licence on hold. It stops new single
+        /// sign-ons exactly as <see cref="Revoked"/> does; the difference is
+        /// only in what the operator is told, because a hold is lifted by the
+        /// vendor and the licence then works again as it is.
+        /// </summary>
+        Suspended = 4,
+    }
+
+    /// <summary>
+    /// One verified status token: what it says and when the vendor signed it.
+    /// <see cref="IssuedAt"/> is set only when <see cref="Outcome"/> is not
+    /// <see cref="LicenceStatusOutcome.NoAnswer"/>.
+    /// </summary>
+    internal sealed class LicenceStatusReading
+    {
+        public static readonly LicenceStatusReading None = new LicenceStatusReading(LicenceStatusOutcome.NoAnswer, null);
+
+        public LicenceStatusReading(LicenceStatusOutcome outcome, DateTimeOffset? issuedAt)
+        {
+            Outcome = outcome;
+            IssuedAt = outcome == LicenceStatusOutcome.NoAnswer ? null : issuedAt;
+        }
+
+        public LicenceStatusOutcome Outcome { get; }
+
+        public DateTimeOffset? IssuedAt { get; }
     }
 
     /// <summary>
@@ -51,13 +79,21 @@ namespace Emby.Sso.Protocol
         /// <summary>A fresh instance each time: <see cref="Renewal"/> is settable, so none is shared.</summary>
         public static LicenceStatusAnswer NoAnswer => new LicenceStatusAnswer(LicenceStatusOutcome.NoAnswer, null);
 
-        public LicenceStatusAnswer(LicenceStatusOutcome outcome, string renewedLicence)
+        public LicenceStatusAnswer(LicenceStatusOutcome outcome, string renewedLicence, string token = null)
         {
             Outcome = outcome;
             RenewedLicence = outcome == LicenceStatusOutcome.Valid ? renewedLicence : null;
+            Token = outcome == LicenceStatusOutcome.NoAnswer ? null : token;
         }
 
         public LicenceStatusOutcome Outcome { get; }
+
+        /// <summary>
+        /// The signed token itself, and only when it verified. It is what the
+        /// plugin keeps as its proof of the vendor's last word - see
+        /// <see cref="LicenceLease"/>.
+        /// </summary>
+        public string Token { get; }
 
         public string RenewedLicence { get; }
 
@@ -97,6 +133,14 @@ namespace Emby.Sso.Protocol
 
         public const string StatusClaim = "status";
 
+        /// <summary>
+        /// Beside a "revoked" status: the value "suspended" says it is a hold.
+        /// Must match <c>Emby.Sso.Licensing.LicenceStatusToken.HoldClaim</c>.
+        /// </summary>
+        public const string HoldClaim = "hold";
+
+        public const string HoldSuspended = "suspended";
+
         /// <summary>See LicenceCheck: one element, never empty, never HMAC.</summary>
         private static readonly string[] AllowedAlgorithms = { SecurityAlgorithms.RsaSha256 };
 
@@ -114,11 +158,38 @@ namespace Emby.Sso.Protocol
             string fingerprint,
             DateTimeOffset now)
         {
+            var reading = await ReadTokenAsync(token, publicKeyJwks, serverId, fingerprint, now, kept: false)
+                .ConfigureAwait(false);
+
+            return reading.Outcome;
+        }
+
+        /// <summary>
+        /// Reads one token, fresh off the wire or <paramref name="kept"/> from
+        /// an earlier check.
+        ///
+        /// THE ONLY DIFFERENCE IS THE TOKEN'S OWN EXPIRY. A token arriving from
+        /// the network must be current, so that an answer from before a
+        /// withdrawal cannot be replayed after it. A kept token is by
+        /// definition older than that - it is yesterday's answer, held as proof
+        /// of when the vendor last spoke - so its <c>exp</c> is not asked, and
+        /// what it is worth is decided from its <c>iat</c> by
+        /// <see cref="LicenceLease"/>. Signature, algorithm, issuer, server and
+        /// licence are checked identically both ways.
+        /// </summary>
+        public static async Task<LicenceStatusReading> ReadTokenAsync(
+            string token,
+            IReadOnlyList<string> publicKeyJwks,
+            string serverId,
+            string fingerprint,
+            DateTimeOffset now,
+            bool kept)
+        {
             if (string.IsNullOrWhiteSpace(token)
                 || string.IsNullOrWhiteSpace(serverId)
                 || string.IsNullOrWhiteSpace(fingerprint))
             {
-                return LicenceStatusOutcome.NoAnswer;
+                return LicenceStatusReading.None;
             }
 
             IReadOnlyList<SecurityKey> keys;
@@ -129,7 +200,7 @@ namespace Emby.Sso.Protocol
             }
             catch (Exception)
             {
-                return LicenceStatusOutcome.NoAnswer;
+                return LicenceStatusReading.None;
             }
 
             var parameters = new TokenValidationParameters
@@ -162,6 +233,11 @@ namespace Emby.Sso.Protocol
                         return false;
                     }
 
+                    if (kept)
+                    {
+                        return true;
+                    }
+
                     if (notBefore.HasValue && ToOffset(notBefore.Value) > now + ClockSkew)
                     {
                         return false;
@@ -179,41 +255,58 @@ namespace Emby.Sso.Protocol
             }
             catch (Exception)
             {
-                return LicenceStatusOutcome.NoAnswer;
+                return LicenceStatusReading.None;
             }
 
             if (!result.IsValid || result.SecurityToken is not JsonWebToken jwt)
             {
-                return LicenceStatusOutcome.NoAnswer;
+                return LicenceStatusReading.None;
             }
 
             // About THIS licence. Without this, a signed answer about any licence
             // the vendor ever issued would apply to this one.
             if (!string.Equals(jwt.Subject, fingerprint, StringComparison.OrdinalIgnoreCase))
             {
-                return LicenceStatusOutcome.NoAnswer;
+                return LicenceStatusReading.None;
             }
 
             if (!jwt.TryGetClaim(StatusClaim, out var claim))
             {
-                return LicenceStatusOutcome.NoAnswer;
+                return LicenceStatusReading.None;
             }
+
+            // The moment the vendor signed it, which is what a lease is counted
+            // from. A token without one did not come from the licensing service.
+            if (!jwt.TryGetClaim(JwtRegisteredClaimNames.Iat, out _))
+            {
+                return LicenceStatusReading.None;
+            }
+
+            var issuedAt = ToOffset(jwt.IssuedAt);
 
             // A REFUSING default: a status word this build has never heard of
             // must not be able to do anything, in either direction.
             switch (claim.Value)
             {
                 case "valid":
-                    return LicenceStatusOutcome.Valid;
+                    return new LicenceStatusReading(LicenceStatusOutcome.Valid, issuedAt);
 
                 case "revoked":
-                    return LicenceStatusOutcome.Revoked;
+                    // Either way it stops sign-ins. The hold claim only chooses
+                    // the sentence, so a value this build does not know reads
+                    // as a plain withdrawal.
+                    return new LicenceStatusReading(
+                        jwt.TryGetClaim(HoldClaim, out var hold)
+                            && string.Equals(hold.Value, HoldSuspended, StringComparison.Ordinal)
+                            ? LicenceStatusOutcome.Suspended
+                            : LicenceStatusOutcome.Revoked,
+                        issuedAt);
 
                 case "unknown":
-                    return LicenceStatusOutcome.Unknown;
+                    return new LicenceStatusReading(LicenceStatusOutcome.Unknown, issuedAt);
 
                 default:
-                    return LicenceStatusOutcome.NoAnswer;
+                    return LicenceStatusReading.None;
             }
         }
 
@@ -225,7 +318,7 @@ namespace Emby.Sso.Protocol
         /// </summary>
         public static bool StopsSignIns(LicenceStatusOutcome outcome)
         {
-            return outcome == LicenceStatusOutcome.Revoked;
+            return outcome == LicenceStatusOutcome.Revoked || outcome == LicenceStatusOutcome.Suspended;
         }
 
         private static DateTimeOffset ToOffset(DateTime value)

@@ -60,7 +60,8 @@
           <label>Licence</label>
           <p id="licenceProblem" style="font-weight: 600;"></p>
           <div class="fieldDescription">
-            Without a valid licence, new sign-ins are refused.
+            Without a valid licence, new sign-ins are refused. People already signed in, and
+            accounts on Emby's own password login, are not affected.
           </div>
         </div>
 
@@ -105,6 +106,11 @@
         <div class="inputContainer">
           <label>Licence</label>
           <p id="licenceStatus" style="font-weight: 600;"></p>
+          <!-- The lease. A licence has to be confirmed by the licensing
+               service at least every 30 days; this says when it last was and
+               by when it must be again, so an operator whose server cannot
+               reach the service finds out weeks before sign-ins stop. -->
+          <div class="fieldDescription" id="licenceConfirmed"></div>
         </div>
 
         <div class="inputContainer">

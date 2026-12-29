@@ -129,6 +129,7 @@ namespace Emby.Sso.Tests
         [Theory]
         [InlineData(400, "invalid_code", "InvalidCode")]
         [InlineData(409, "code_exhausted", "CodeExhausted")]
+        [InlineData(409, "licence_suspended", "Suspended")]
         [InlineData(400, "malformed_request", "MalformedRequest")]
         [InlineData(429, "rate_limited", "RateLimited")]
         [InlineData(500, "server_error", "ServiceError")]

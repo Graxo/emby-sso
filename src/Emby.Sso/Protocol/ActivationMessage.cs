@@ -144,6 +144,14 @@ namespace Emby.Sso.Protocol
                         + "another licence.",
                         detail);
 
+                case "licence_suspended":
+                    return ActivationResult.Refused(
+                        ActivationOutcome.Suspended,
+                        "This licence is suspended, so it cannot be activated at the moment. Your code is right "
+                        + "and nothing has been used up. Contact the vendor; once the suspension is lifted, "
+                        + "press Activate again.",
+                        detail);
+
                 case "malformed_request":
                     return ActivationResult.Refused(
                         ActivationOutcome.MalformedRequest,
@@ -204,6 +212,7 @@ namespace Emby.Sso.Protocol
             {
                 case "invalid_code":
                 case "code_exhausted":
+                case "licence_suspended":
                 case "malformed_request":
                 case "rate_limited":
                 case "server_error":

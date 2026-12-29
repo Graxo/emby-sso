@@ -56,7 +56,9 @@ to SSO.
 read what runs on your server; you may not redistribute it or run it without a
 licence. See [`LICENSE`](LICENSE).
 
-A licence is issued for one Emby server and checked offline on that server.
+A licence is issued for one Emby server and checked on that server. It also
+has to be confirmed by the licensing service at least once every 30 days, which
+the plugin does by itself once a day.
 Buy one from the plugin's settings page (**Buy a licence**), then paste the
 redemption code you receive and press **Activate**.
 

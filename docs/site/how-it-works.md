@@ -140,8 +140,10 @@ The record is kept in `<Emby data folder>/emby-sso/subject-bindings.json`.
 
 ## The licence, and what talks to the internet
 
-The licence is checked offline, on your server, at every sign-in. Without a
-valid licence, **new** SSO sign-ins and account creation are refused. Nothing
+The licence is checked on your server at every sign-in, without a network
+call. It also has to have been confirmed by the licensing service within the
+last 30 days, which the daily check below takes care of. Without a valid,
+confirmed licence, **new** SSO sign-ins and account creation are refused. Nothing
 else changes: open sessions keep working and Emby's own accounts are
 unaffected, so a licence problem never locks you out of your server.
 
@@ -150,8 +152,11 @@ The plugin contacts the vendor (`license.koper.cloud`) only:
 - when you press **Activate**, sending your redemption code and server id;
 - once a day, from the scheduled task *Check the SSO plugin licence and for
   updates*, sending your server id, a fingerprint of the licence and the plugin
-  version. It can renew your licence and tells you about new versions. You can
-  turn this task off.
+  version. It confirms your licence, can renew it and tells you about new
+  versions;
+- from a sign-in or the settings page, with the same three values, but only
+  when the daily check has not got through for a week, or when the licence is
+  currently refused and the answer may have changed.
 
 No usernames, libraries or viewing data are ever sent. See
 [Licensing](licensing.md).

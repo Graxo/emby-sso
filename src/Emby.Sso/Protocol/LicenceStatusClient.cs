@@ -142,11 +142,13 @@ namespace Emby.Sso.Protocol
             string fingerprint,
             DateTimeOffset now)
         {
+            var token = ReadString(body, "status");
+
             var outcome = await LicenceStatusCheck
-                .ReadAsync(ReadString(body, "status"), publicKeyJwks, serverId, fingerprint, now)
+                .ReadAsync(token, publicKeyJwks, serverId, fingerprint, now)
                 .ConfigureAwait(false);
 
-            return new LicenceStatusAnswer(outcome, ReadString(body, "licence"));
+            return new LicenceStatusAnswer(outcome, ReadString(body, "licence"), token);
         }
 
         /// <summary>

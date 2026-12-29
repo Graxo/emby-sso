@@ -19,17 +19,21 @@ namespace Emby.Sso.Tasks
     /// server can watch it and stop it - not from a background thread nobody can
     /// see.
     ///
-    /// WHAT IT CAN AND CANNOT DO. It can set a flag that stops NEW single
-    /// sign-ons, when the vendor returns a correctly signed revocation naming
-    /// this server and this licence. It cannot do anything else: not on a
-    /// network failure, not on an unsigned answer, not on an answer about
-    /// another server, not on a stale one. See Protocol.LicenceStatusCheck,
-    /// where every one of those is a test.
+    /// WHAT IT CAN AND CANNOT DO. It stores the vendor's signed answer: a
+    /// confirmation, which keeps the licence's 30-day lease fresh, or a
+    /// withdrawal or suspension naming this server and this licence, which
+    /// stops NEW single sign-ons. It cannot do anything on a network failure,
+    /// an unsigned answer, an answer about another server or a stale one. See
+    /// Protocol.LicenceStatusCheck, where every one of those is a test.
     ///
-    /// Turning this task off means revocations never arrive. That is the
-    /// operator's call and it is not fought: an offline server has always been a
-    /// supported way to run this plugin, and a check that cannot be declined is
-    /// not a check, it is a leash.
+    /// Turning this task off no longer keeps a withdrawal from arriving, and
+    /// it does not strand an honest server either: a lease older than a week
+    /// makes the sign-in gate ask for itself (Protocol.LicenceLease). A server
+    /// with no route to the licensing service at all stops new single
+    /// sign-ons 30 days after its last confirmation. That is a decision the
+    /// vendor made deliberately, replacing the earlier "an offline server is
+    /// supported" - the task is still the visible, schedulable place the call
+    /// normally happens.
     /// </summary>
     public class LicenceCheckTask : IScheduledTask
     {
@@ -46,7 +50,9 @@ namespace Emby.Sso.Tasks
 
         public string Description =>
             "Asks the licensing service once a day whether this server's licence is still valid, and whether a "
-            + "newer version of the plugin has been published. If it cannot be reached, nothing changes. "
+            + "newer version of the plugin has been published. If it cannot be reached, nothing changes that "
+            + "day; a licence has to be confirmed at least once every 30 days, or new single sign-ons stop "
+            + "until it is. "
             + "NOTHING IS EVER INSTALLED BY THIS TASK - an update is only installed when an administrator presses "
             + "the button on the plugin's configuration page.";
 
@@ -122,6 +128,15 @@ namespace Emby.Sso.Tasks
 
                     break;
 
+                case LicenceStatusOutcome.Suspended:
+                    _logger.Error(
+                        "SSO licence check: the vendor has SUSPENDED this server's licence. New single sign-ons "
+                        + "will be refused until the suspension is lifted, and resume by themselves when it is; "
+                        + "sessions already open keep working and Emby's own accounts are unaffected. Contact "
+                        + "the vendor.");
+
+                    break;
+
                 case LicenceStatusOutcome.Valid:
                     _logger.Info("SSO licence check: the licence is still valid.");
 
@@ -138,8 +153,12 @@ namespace Emby.Sso.Tasks
                     break;
 
                 default:
-                    _logger.Debug(
-                        "SSO licence check: no usable answer. Nothing has changed; it will try again tomorrow.");
+                    // Info, not Debug, now that going without an answer for 30
+                    // days has a consequence: an operator reading the log
+                    // should be able to see it was not getting through.
+                    _logger.Info(
+                        "SSO licence check: no usable answer from the licensing service. Nothing has changed; it "
+                        + "will try again tomorrow. The licence has to be confirmed at least every 30 days.");
 
                     break;
             }

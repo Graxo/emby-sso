@@ -88,6 +88,25 @@ define(['baseView', 'loading', 'globalize', 'emby-input', 'emby-button', 'emby-c
                 ? status + ' until ' + info.ExpiresUtc
                 : status;
 
+            // Plain when the daily check is doing its job, and a warning in
+            // words once it has not got through for a week - there are still
+            // three weeks left at that point, which is the time to say so.
+            var confirmed = '';
+
+            if (licensed && info.ConfirmedUtc && info.ConfirmBeforeUtc) {
+                confirmed = info.ConfirmationOverdue === true
+                    ? 'Last confirmed by the licensing service on ' + info.ConfirmedUtc
+                        + '. The daily check is not getting through: unless this server reaches '
+                        + 'the licensing service before ' + info.ConfirmBeforeUtc + ', new sign-ins stop.'
+                    : 'Confirmed by the licensing service on ' + info.ConfirmedUtc
+                        + '. Checked again daily; it has to be confirmed at least every 30 days.';
+            }
+
+            var confirmedLine = page.querySelector('#licenceConfirmed');
+
+            confirmedLine.textContent = confirmed;
+            confirmedLine.style.fontWeight = info.ConfirmationOverdue === true ? '600' : '';
+
             page.querySelector('#licenceProblem').textContent = licensed ? '' : status;
             page.querySelector('#serverId').value = info.ServerId || '';
 

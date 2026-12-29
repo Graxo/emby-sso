@@ -76,6 +76,12 @@ namespace Emby.Sso.Protocol
         /// the vendor.
         /// </summary>
         PendingSignature = 11,
+
+        /// <summary>
+        /// The code is real and the vendor has it on hold. Not a typo and not
+        /// used up, so the action is to contact the vendor, not to retype it.
+        /// </summary>
+        Suspended = 12,
     }
 
     /// <summary>

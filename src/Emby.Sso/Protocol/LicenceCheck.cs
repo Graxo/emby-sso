@@ -75,12 +75,18 @@ namespace Emby.Sso.Protocol
     /// </summary>
     internal sealed class LicenceStatus
     {
-        public LicenceStatus(LicenceOutcome outcome, string detail, string licensee = null, DateTimeOffset? expiresAt = null)
+        public LicenceStatus(
+            LicenceOutcome outcome,
+            string detail,
+            string licensee = null,
+            DateTimeOffset? expiresAt = null,
+            DateTimeOffset? issuedAt = null)
         {
             Outcome = outcome;
             Detail = detail;
             Licensee = licensee;
             ExpiresAt = expiresAt;
+            IssuedAt = issuedAt;
         }
 
         public LicenceOutcome Outcome { get; }
@@ -97,6 +103,13 @@ namespace Emby.Sso.Protocol
 
         /// <summary>The <c>exp</c> claim, on an outcome that admits.</summary>
         public DateTimeOffset? ExpiresAt { get; }
+
+        /// <summary>
+        /// The <c>iat</c> claim, on an outcome that admits: the moment the
+        /// vendor signed this licence, which is also the first moment the
+        /// vendor is known to have stood behind it. See <see cref="LicenceLease"/>.
+        /// </summary>
+        public DateTimeOffset? IssuedAt { get; }
     }
 
     /// <summary>
@@ -378,7 +391,8 @@ namespace Emby.Sso.Protocol
                 outcome,
                 "licensed to '" + LogSafeText.Flatten(licensee) + "' until " + Format(expiresAt),
                 licensee,
-                expiresAt);
+                expiresAt,
+                issuedAt);
         }
 
         /// <summary>
